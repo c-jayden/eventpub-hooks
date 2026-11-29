@@ -6,30 +6,72 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      publishNpm:
+        description: "Publish package to npm registry."
+        required: false
+        default: false
+        type: boolean
       draft:
         description: "Create the GitHub Release as a draft."
         required: false
         default: true
-        type: boolean
-      prerelease:
-        description: "Mark the GitHub Release as a prerelease."
-        required: false
-        default: false
         type: boolean
 
 permissions:
   contents: write
 
 jobs:
-  release:
-    name: Verify & Publish
+  verify:
+    name: Verify (Typecheck, Build & Test)
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Validate version
+        id: meta
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          if (!pkg.version) throw new Error('package.json version is missing');
+          const tag = `v${pkg.version}`;
+          if (process.env.GITHUB_EVENT_NAME === 'push' && process.env.GITHUB_REF_NAME !== tag) {
+            throw new Error(`Tag ${process.env.GITHUB_REF_NAME} does not match package.json (${tag})`);
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${pkg.version}\ntag=${tag}\n`);
+          NODE
+
+      - name: Install, typecheck, build & test
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+
+  publish:
+    name: Publish to npm & GitHub Release
+    needs: verify
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -43,28 +85,27 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           cache: pnpm
 
-      - name: Validate version
-        shell: bash
-        run: |
-          node <<'NODE'
-          const fs = require('node:fs');
-          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-          if (!pkg.version) throw new Error('package.json version is missing');
-          const tagName = `v${pkg.version}`;
-          if (process.env.GITHUB_EVENT_NAME === 'push' && process.env.GITHUB_REF_NAME !== tagName) {
-            throw new Error(`Tag ${process.env.GITHUB_REF_NAME} does not match package.json (${tagName})`);
-          }
-          fs.appendFileSync(process.env.GITHUB_ENV, `APP_VERSION=${pkg.version}\nTAG_NAME=${tagName}\n`);
-          NODE
-
-      - name: Install, typecheck & test
+      - name: Install & build
         run: |
           pnpm install --frozen-lockfile
-          pnpm run typecheck
-          pnpm test
+          pnpm run build
+
+      - name: Publish to npm
+        if: github.event_name == 'push' || inputs.publishNpm == true
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN secret is not configured. Add it in Repository Settings → Secrets and variables → Actions."
+            exit 1
+          fi
+          npm publish --access public
 
       - name: Generate release notes
         shell: bash
+        env:
+          APP_VERSION: ${{ needs.verify.outputs.version }}
+          TAG_NAME: ${{ needs.verify.outputs.tag }}
         run: |
           node <<'NODE'
           const fs = require('node:fs');
@@ -113,20 +154,13 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ needs.verify.outputs.tag }}
           RELEASE_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
-          RELEASE_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
             gh release edit "$TAG_NAME" --title "eventpub-hooks $TAG_NAME" --notes-file release-body.md
           else
             args=(release create "$TAG_NAME" --title "eventpub-hooks $TAG_NAME" --notes-file release-body.md)
             if [ "$RELEASE_DRAFT" = "true" ]; then args+=(--draft); fi
-            if [ "$RELEASE_PRERELEASE" = "true" ]; then args+=(--prerelease); fi
             gh "${args[@]}"
           fi
-
-      - name: Publish to npm (when NPM_TOKEN is configured)
-        if: github.event_name == 'push' && env.NODE_AUTH_TOKEN != ''
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
