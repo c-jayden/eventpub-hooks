@@ -5,8 +5,7 @@ All notable changes to **eventpub-hooks** will be documented in this file.
 ## [Unreleased]
 
 ### ⚡ Improvements
-- Added Windows, macOS, and Linux CI workflow (`typecheck`, `build`, and unit tests).
-- Added automated GitHub Release workflow with tarball packaging, SHA-256 checksums, and optional npm publish.
+- Added GitHub Actions CI (`typecheck`, `build`, and unit tests) and npm/GitHub Release workflow.
 - Added zero-dependency Node unit test suite (`test/index.test.mjs`).
 
 ## 1.0.2 - 2024-09-21

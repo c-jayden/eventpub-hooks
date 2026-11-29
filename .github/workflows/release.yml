@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   release:
-    name: Build, Verify & Publish Release
+    name: Verify & Publish
     runs-on: ubuntu-latest
 
     steps:
@@ -57,16 +57,11 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_ENV, `APP_VERSION=${pkg.version}\nTAG_NAME=${tagName}\n`);
           NODE
 
-      - name: Install, test & pack
-        shell: bash
+      - name: Install, typecheck & test
         run: |
           pnpm install --frozen-lockfile
           pnpm run typecheck
           pnpm test
-          mkdir -p release-assets
-          tarball="$(npm pack --pack-destination release-assets | tail -n 1)"
-          (cd release-assets && sha256sum "$tarball" > SHA256SUMS.txt)
-          echo "TARBALL_NAME=$tarball" >> "$GITHUB_ENV"
 
       - name: Generate release notes
         shell: bash
@@ -75,8 +70,6 @@ jobs:
           const fs = require('node:fs');
           const version = process.env.APP_VERSION;
           const tag = process.env.TAG_NAME;
-          const repo = process.env.GITHUB_REPOSITORY;
-          const tarball = process.env.TARBALL_NAME;
 
           let section = '';
           if (fs.existsSync('CHANGELOG.md')) {
@@ -94,12 +87,10 @@ jobs:
             }
             section = buf.join('\n').trim();
           }
-
           if (!section) {
-            section = '- 本次更新详情见 [CHANGELOG.md](./CHANGELOG.md)。';
+            section = '- See [CHANGELOG.md](./CHANGELOG.md) for details.';
           }
 
-          const base = `https://github.com/${repo}/releases/download/${tag}`;
           const body = [
             `## eventpub-hooks ${tag}`,
             '',
@@ -107,21 +98,15 @@ jobs:
             '',
             '---',
             '',
-            '### 📦 安装与下载',
+            '### Installation',
             '',
             '```bash',
             'npm install eventpub-hooks',
-            '# 或 pnpm add eventpub-hooks',
             '```',
-            '',
-            '| 产物 | 说明 | 下载 |',
-            '| :--- | :--- | :--- |',
-            `| **NPM Tarball** | 编译后 JS + TypeScript 类型声明（全平台通用） | [\`${tarball}\`](${base}/${tarball}) |`,
-            `| **校验文件** | SHA-256 完整性校验 | [\`SHA256SUMS.txt\`](${base}/SHA256SUMS.txt) |`,
             '',
           ].join('\n');
 
-          fs.writeFileSync('release-assets/release-body.md', body, 'utf8');
+          fs.writeFileSync('release-body.md', body, 'utf8');
           NODE
 
       - name: Create or update GitHub Release
@@ -132,16 +117,15 @@ jobs:
           RELEASE_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
         run: |
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release edit "$TAG_NAME" --title "eventpub-hooks $TAG_NAME" --notes-file release-assets/release-body.md
+            gh release edit "$TAG_NAME" --title "eventpub-hooks $TAG_NAME" --notes-file release-body.md
           else
-            args=(release create "$TAG_NAME" --title "eventpub-hooks $TAG_NAME" --notes-file release-assets/release-body.md)
+            args=(release create "$TAG_NAME" --title "eventpub-hooks $TAG_NAME" --notes-file release-body.md)
             if [ "$RELEASE_DRAFT" = "true" ]; then args+=(--draft); fi
             if [ "$RELEASE_PRERELEASE" = "true" ]; then args+=(--prerelease); fi
             gh "${args[@]}"
           fi
-          gh release upload "$TAG_NAME" "release-assets/$TARBALL_NAME" release-assets/SHA256SUMS.txt --clobber
 
-      - name: Publish to npm (optional, requires NPM_TOKEN secret)
+      - name: Publish to npm (when NPM_TOKEN is configured)
         if: github.event_name == 'push' && env.NODE_AUTH_TOKEN != ''
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
