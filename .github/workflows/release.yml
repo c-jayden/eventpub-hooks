@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create the GitHub Release as a draft."
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease."
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, Verify & Publish Release
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+          cache: pnpm
+
+      - name: Validate version
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          if (!pkg.version) throw new Error('package.json version is missing');
+          const tagName = `v${pkg.version}`;
+          if (process.env.GITHUB_EVENT_NAME === 'push' && process.env.GITHUB_REF_NAME !== tagName) {
+            throw new Error(`Tag ${process.env.GITHUB_REF_NAME} does not match package.json (${tagName})`);
+          }
+          fs.appendFileSync(process.env.GITHUB_ENV, `APP_VERSION=${pkg.version}\nTAG_NAME=${tagName}\n`);
+          NODE
+
+      - name: Install, test & pack
+        shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+          mkdir -p release-assets
+          tarball="$(npm pack --pack-destination release-assets | tail -n 1)"
+          (cd release-assets && sha256sum "$tarball" > SHA256SUMS.txt)
+          echo "TARBALL_NAME=$tarball" >> "$GITHUB_ENV"
+
+      - name: Generate release notes
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const version = process.env.APP_VERSION;
+          const tag = process.env.TAG_NAME;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const tarball = process.env.TARBALL_NAME;
+
+          let section = '';
+          if (fs.existsSync('CHANGELOG.md')) {
+            const lines = fs.readFileSync('CHANGELOG.md', 'utf8').split(/\r?\n/);
+            let capturing = false;
+            const buf = [];
+            for (const line of lines) {
+              if (/^##\s+/.test(line)) {
+                if (capturing) break;
+                const re = new RegExp(`^##\\s+\\[?v?${version.replace(/\./g, '\\.')}\\]?(?:\\b|\\s|$)`);
+                if (re.test(line)) capturing = true;
+                continue;
+              }
+              if (capturing) buf.push(line);
+            }
+            section = buf.join('\n').trim();
+          }
+
+          if (!section) {
+            section = '- 本次更新详情见 [CHANGELOG.md](./CHANGELOG.md)。';
+          }
+
+          const base = `https://github.com/${repo}/releases/download/${tag}`;
+          const body = [
+            `## eventpub-hooks ${tag}`,
+            '',
+            section,
+            '',
+            '---',
+            '',
+            '### 📦 安装与下载',
+            '',
+            '```bash',
+            'npm install eventpub-hooks',
+            '# 或 pnpm add eventpub-hooks',
+            '```',
+            '',
+            '| 产物 | 说明 | 下载 |',
+            '| :--- | :--- | :--- |',
+            `| **NPM Tarball** | 编译后 JS + TypeScript 类型声明（全平台通用） | [\`${tarball}\`](${base}/${tarball}) |`,
+            `| **校验文件** | SHA-256 完整性校验 | [\`SHA256SUMS.txt\`](${base}/SHA256SUMS.txt) |`,
+            '',
+          ].join('\n');
+
+          fs.writeFileSync('release-assets/release-body.md', body, 'utf8');
+          NODE
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_DRAFT: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
+          RELEASE_PRERELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" --title "eventpub-hooks $TAG_NAME" --notes-file release-assets/release-body.md
+          else
+            args=(release create "$TAG_NAME" --title "eventpub-hooks $TAG_NAME" --notes-file release-assets/release-body.md)
+            if [ "$RELEASE_DRAFT" = "true" ]; then args+=(--draft); fi
+            if [ "$RELEASE_PRERELEASE" = "true" ]; then args+=(--prerelease); fi
+            gh "${args[@]}"
+          fi
+          gh release upload "$TAG_NAME" "release-assets/$TARBALL_NAME" release-assets/SHA256SUMS.txt --clobber
+
+      - name: Publish to npm (optional, requires NPM_TOKEN secret)
+        if: github.event_name == 'push' && env.NODE_AUTH_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
